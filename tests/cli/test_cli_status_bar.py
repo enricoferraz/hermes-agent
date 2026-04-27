@@ -2,12 +2,13 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from cli import HermesCLI
+from cli import HermesCLI, _memory_line_ansi
 
 
 def _make_cli(model: str = "anthropic/claude-sonnet-4-20250514"):
     cli_obj = HermesCLI.__new__(HermesCLI)
     cli_obj.model = model
+    cli_obj.config = {}
     cli_obj.session_start = datetime.now() - timedelta(minutes=14, seconds=32)
     cli_obj.conversation_history = [{"role": "user", "content": "hi"}]
     cli_obj.agent = None
@@ -422,3 +423,65 @@ class TestStatusBarWidthSource:
         mock_get_app.assert_not_called()
         mock_shutil.assert_not_called()
         assert len(text) > 0
+
+
+class TestCLIMemoryUsageReport:
+    def test_show_memory_usage_renders_user_and_memory_progress_bars(self, capsys, monkeypatch, tmp_path):
+        memory_dir = tmp_path / "memories"
+        memory_dir.mkdir()
+        (memory_dir / "USER.md").write_text("prefers concise\n§\nuses WSL", encoding="utf-8")
+        (memory_dir / "MEMORY.md").write_text("project fact", encoding="utf-8")
+        monkeypatch.setattr("tools.memory_tool.get_memory_dir", lambda: memory_dir)
+
+        cli_obj = _make_cli()
+        cli_obj.config = {"memory": {"user_char_limit": 100, "memory_char_limit": 50}}
+
+        cli_obj._show_memory_usage()
+        output = capsys.readouterr().out
+        lines = [line for line in output.splitlines() if line]
+
+        assert any("Memory" in line for line in lines)
+        assert any("USER.md" in line and "26 / 100" in line for line in lines)
+        assert any("MEMORY.md" in line and "12 / 50" in line for line in lines)
+        assert any("free 74" in line for line in lines)
+        assert any("free 38" in line for line in lines)
+        assert any("[" in line and "█" in line and "░" in line for line in lines)
+        assert all(len(line) == 79 for line in lines if line.startswith("#"))
+
+    def test_show_memory_usage_uses_ansi_colors_when_tty_is_available(self, monkeypatch, tmp_path):
+        memory_dir = tmp_path / "memories"
+        memory_dir.mkdir()
+        (memory_dir / "USER.md").write_text("x" * 80, encoding="utf-8")
+        (memory_dir / "MEMORY.md").write_text("x" * 95, encoding="utf-8")
+        monkeypatch.setattr("tools.memory_tool.get_memory_dir", lambda: memory_dir)
+
+        cli_obj = _make_cli()
+        cli_obj.config = {"memory": {"user_char_limit": 100, "memory_char_limit": 100}}
+        monkeypatch.setattr("cli._memory_table_colors_enabled", lambda: True)
+        captured = []
+        monkeypatch.setattr("cli._cprint", captured.append)
+
+        cli_obj._show_memory_usage()
+
+        assert captured
+        assert any("\x1b[" in line for line in captured)
+        assert any("\x1b[1;33m" in line and "80%" in line for line in captured)
+        assert any("\x1b[1;31m" in line and "95%" in line for line in captured)
+
+    def test_memory_line_ansi_colors_usage_thresholds(self):
+        safe = "# USER.md    | [██████░░░░░░░░░░░░░░░░░░]  25%  25 / 100  free 75           #"
+        warning = "# USER.md    | [███████████████████░░░░░]  80%  80 / 100  free 20           #"
+        critical = "# MEMORY.md  | [██████████████████████░░]  95%  95 / 100  free 5            #"
+
+        assert "\x1b[1;32m" in _memory_line_ansi(safe)
+        assert "\x1b[1;33m" in _memory_line_ansi(warning)
+        assert "\x1b[1;31m" in _memory_line_ansi(critical)
+
+    def test_memory_command_dispatches_to_memory_usage_report(self, monkeypatch):
+        cli_obj = _make_cli()
+        called = []
+        monkeypatch.setattr(cli_obj, "_show_memory_usage", lambda: called.append(True))
+
+        assert cli_obj.process_command("/memory") is True
+
+        assert called == [True]
