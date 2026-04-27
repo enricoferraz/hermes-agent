@@ -1188,6 +1188,61 @@ def _cprint(text: str):
     _pt_print(_PT_ANSI(text))
 
 
+def _memory_table_colors_enabled() -> bool:
+    if os.environ.get("NO_COLOR"):
+        return False
+    if str(os.environ.get("TERM", "")).strip().lower() == "dumb":
+        return False
+    stream = getattr(sys, "stdout", None)
+    isatty = getattr(stream, "isatty", None)
+    if callable(isatty):
+        try:
+            return bool(isatty())
+        except Exception:
+            return False
+    return False
+
+
+def _memory_line_ansi(line: str) -> str:
+    """Colorize `/memory` table lines without changing visible width."""
+    reset = "\x1b[0m"
+    dim = "\x1b[2;37m"
+    bright_cyan = "\x1b[1;36m"
+    bright_green = "\x1b[1;32m"
+    bright_yellow = "\x1b[1;33m"
+    bright_red = "\x1b[1;31m"
+
+    if line == "#" * 79:
+        return f"{dim}{line}{reset}"
+    if "|" not in line and line.startswith("#") and line.endswith("#"):
+        return f"{dim}#{reset}{bright_cyan}{line[1:-1]}{reset}{dim}#{reset}"
+    if "|" not in line or not (line.startswith("#") and line.endswith("#")):
+        return line
+
+    label = line[2:12]
+    value = line[15:77]
+    pct_match = re.search(r"(\[[█░]+\])\s+(\d+)%", value)
+    pct = int(pct_match.group(2)) if pct_match else 0
+    usage_color = bright_green if pct < 70 else bright_yellow if pct < 90 else bright_red
+
+    if pct_match:
+        start, end = pct_match.span()
+        value = (
+            value[:start]
+            + f"{usage_color}{pct_match.group(1)} {pct_match.group(2)}%{reset}"
+            + value[end:]
+        )
+    value = re.sub(r"(free\s+[\d,]+)", f"{bright_green}\\1{reset}", value, count=1)
+
+    return (
+        f"{dim}#{reset} "
+        f"{bright_cyan}{label}{reset} "
+        f"{dim}|{reset} "
+        f"{value} "
+        f"{dim}#{reset}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # File-drop / local attachment detection — extracted as pure helpers for tests.
 # ---------------------------------------------------------------------------
@@ -5992,6 +6047,8 @@ class HermesCLI:
             self._manual_compress(cmd_original)
         elif canonical == "usage":
             self._show_usage()
+        elif canonical == "memory":
+            self._show_memory_usage()
         elif canonical == "insights":
             self._show_insights(cmd_original)
         elif canonical == "copy":
@@ -6970,6 +7027,58 @@ class HermesCLI:
 
         args = SimpleNamespace(lines=200, expire=7, local=False)
         run_debug_share(args)
+
+    def _show_memory_usage(self):
+        """Show USER.md and MEMORY.md character budget usage as progress bars."""
+        from tools.memory_tool import MemoryStore
+
+        mem_config = getattr(self, "config", {}).get("memory", {}) if isinstance(getattr(self, "config", {}), dict) else {}
+        memory_limit = int(mem_config.get("memory_char_limit", 2200) or 2200)
+        user_limit = int(mem_config.get("user_char_limit", 1375) or 1375)
+
+        store = MemoryStore(memory_char_limit=memory_limit, user_char_limit=user_limit)
+        store.load_from_disk()
+
+        total = 79
+        inner = total - 2
+        col1 = 10
+        col2 = 62
+
+        def bar_line() -> str:
+            return "#" * total
+
+        def center_line(text: str) -> str:
+            shown = f" {text.strip()} " if text.strip() else " "
+            if len(shown) > inner:
+                shown = " " + shown.strip()[: inner - 4] + "… "
+            return f"#{shown:^{inner}}#"
+
+        def progress_bar(used: int, limit: int, width: int = 24) -> str:
+            pct = 0.0 if limit <= 0 else min(100.0, max(0.0, (used / limit) * 100.0))
+            filled = int((pct / 100.0) * width)
+            return "[" + "█" * filled + "░" * (width - filled) + "]"
+
+        def row(label: str, used: int, limit: int) -> str:
+            pct = 0 if limit <= 0 else round(min(100.0, max(0.0, (used / limit) * 100.0)))
+            available = max(0, limit - used)
+            value = f"{progress_bar(used, limit)} {pct:>3}%  {used:,} / {limit:,}  free {available:,}"
+            if len(value) > col2:
+                value = value[: col2 - 1] + "…"
+            return f"# {label:<{col1}} | {value:<{col2}} #"
+
+        rows = [
+            bar_line(),
+            center_line("Memory"),
+            bar_line(),
+            row("USER.md", store._char_count("user"), user_limit),
+            row("MEMORY.md", store._char_count("memory"), memory_limit),
+            bar_line(),
+        ]
+        for line in rows:
+            if _memory_table_colors_enabled():
+                _cprint(_memory_line_ansi(line))
+            else:
+                print(line)
 
     def _show_usage(self):
         """Show rate limits (if available) and session token usage."""
